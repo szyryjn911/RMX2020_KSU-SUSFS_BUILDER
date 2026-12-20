@@ -131,7 +131,7 @@ jobs:
           curl -LO https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
           tar -xzf Python-2.7.18.tgz
           cd Python-2.7.18
-          ./configure --prefix=/usr/local/python2.7
+          ./configure --prefix=/usr/local/python2.7 CFLAGS="-std=gnu99 -Wno-error"
           make -j$(nproc)
           sudo make install
           sudo ln -sf /usr/local/python2.7/bin/python2.7 /usr/bin/python
