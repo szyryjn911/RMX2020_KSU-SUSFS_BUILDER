@@ -1,0 +1,379 @@
+name: Compile Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_range:
+        description: Android version range
+        required: true
+        type: choice
+        options:
+          - "A10~13"
+          - "A13~17"
+
+      kernel_source:
+        description: Kernel Source Repo URL
+        required: true
+        type: string
+
+      kernel_branch:
+        description: Kernel Branch
+        required: true
+        type: string
+
+      defconfig_name:
+        description: Defconfig Name
+        required: true
+        type: string
+
+      device_codename:
+        description: Device Codename
+        required: true
+        type: string
+
+      kernel_type:
+        description: Kernel type
+        required: true
+        type: choice
+        options:
+          - KSU
+          - NON-KSU
+
+      susfs:
+        description: Enable SUSFS
+        required: true
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  Kernel_CI:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RANGE: ${{ inputs.android_range }}
+      KERNEL_SOURCE: ${{ inputs.kernel_source }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      DEFCONFIG_NAME: ${{ inputs.defconfig_name }}
+      DEVICE: ${{ inputs.device_codename }}
+      KERNEL_TYPE: ${{ inputs.kernel_type }}
+      SUSFS: ${{ inputs.susfs }}
+      AK_REPO: https://github.com/szyryjn911/AnyKernel3.git
+      AK_BRANCH: RMX2020
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fail fast (before the long toolchain/kernel downloads) if SUSFS is on but the patch is missing
+      - name: Validate inputs
+        run: |
+          if [ "$SUSFS" = "true" ]; then
+            if [ "$KERNEL_TYPE" = "NON-KSU" ]; then
+              echo "::error::SUSFS needs KSU. Set kernel_type=KSU or susfs=false."
+              exit 1
+            fi
+            PATCH="patches/susfs-${RANGE}.patch"
+            if [ ! -f "$PATCH" ]; then
+              echo "::error::$PATCH not found in this repo. Upload it to the patches/ folder or set susfs=false."
+              exit 1
+            fi
+            echo "SUSFS patch found: $PATCH"
+          fi
+
+      - name: Setup SWAP
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+          bc bison flex \
+          libssl-dev \
+          libelf-dev \
+          libdw-dev \
+          build-essential \
+          lz4 \
+          zstd \
+          git \
+          python3 \
+          curl \
+          dwarves \
+          cpio \
+          gcc-aarch64-linux-gnu
+
+      - name: Clone Kernel Source
+        run: |
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_SOURCE" kernel
+
+      # ---------------- A10~13 : old clang + gcc ----------------
+      - name: Download Clang + GCC (A10~13)
+        if: ${{ inputs.android_range == 'A10~13' }}
+        run: |
+          mkdir -p toolchains
+          cd toolchains
+          echo "Downloading clang from Github"
+          git clone --depth=1 https://github.com/SpiceOS-Beta/android_prebuilts_clang_host_linux-x86_clang-7612306 clang
+          echo "Downloading gcc-64 from Github"
+          git clone --depth=1 https://github.com/sukrut-kelkar/gcc-linaro-4.9 gcc-64
+          echo "Downloading gcc-32 from github"
+          git clone --depth=1 https://github.com/chenxiaoqun/gcc-linaro-4.9.4-2017.01-x86_64_arm-linux-gnueabihf gcc-32
+
+      - name: Install Python2 from source (A10~13)
+        if: ${{ inputs.android_range == 'A10~13' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential checkinstall libncurses-dev libssl-dev \
+          libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev libreadline-dev libdb-dev
+          curl -LO https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+          tar -xzf Python-2.7.18.tgz
+          cd Python-2.7.18
+          ./configure --prefix=/usr/local/python2.7
+          make -j$(nproc)
+          sudo make install
+          sudo ln -sf /usr/local/python2.7/bin/python2.7 /usr/bin/python
+          sudo ln -sf /usr/local/python2.7/bin/python2.7 /usr/bin/python2
+
+      # ---------------- A13~17 : latest Neutron clang ----------------
+      - name: Download latest Neutron Clang (A13~17)
+        if: ${{ inputs.android_range == 'A13~17' }}
+        run: |
+          set -euo pipefail
+          mkdir -p toolchains/neutron
+          cd toolchains/neutron
+          BASE=https://raw.githubusercontent.com/Neutron-Toolchains/clang-build-catalogue/main
+          TAG=$(curl -fsSL "$BASE/latest.txt" | grep -A1 '^\[tag\]' | tail -n1 | tr -d '[:space:]')
+          SHA=$(curl -fsSL "$BASE/${TAG}-info.txt" | grep -A1 '^\[shasum\]' | tail -n1 | tr -d '[:space:]')
+          if [ -z "$TAG" ] || [ -z "$SHA" ]; then
+            echo "::error::Could not resolve latest Neutron clang tag/sha"
+            exit 1
+          fi
+          echo "Latest Neutron clang tag: $TAG"
+          curl -fL --retry 3 -o neutron.tar.zst \
+            "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${TAG}/neutron-clang-${TAG}.tar.zst"
+          echo "${SHA}  neutron.tar.zst" | sha256sum -c -
+          tar -I zstd -xf neutron.tar.zst
+          rm -f neutron.tar.zst
+
+          # Fallback: if the runner's glibc is too old for this build, patch it with Neutron's own tool (antman)
+          if ! ./bin/clang --version >/dev/null 2>&1; then
+            echo "::warning::Neutron clang does not run on this runner's glibc, applying antman glibc patch"
+            sudo apt-get install -y file wget
+            curl -fsSLo antman https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman
+            chmod +x antman
+            ./antman --patch=glibc --noconfirm --noprogress
+          fi
+          ./bin/clang --version | head -n1
+
+      # ---------------- KernelSU ----------------
+      - name: Setup sKernelSU
+        if: ${{ inputs.kernel_type == 'KSU' }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          git clone --depth=1 -b master https://github.com/szyryjn911/sKernelSU.git KernelSU
+          if [ ! -f KernelSU/kernel/Kconfig ]; then
+            echo "::error::KernelSU/kernel/Kconfig missing in szyryjn911/sKernelSU master"
+            exit 1
+          fi
+          echo "KSU_SHA=$(git -C KernelSU rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+          # same thing kernel/setup.sh does: symlink + Makefile + Kconfig entries
+          ln -sfn "$(realpath --relative-to=drivers KernelSU/kernel)" drivers/kernelsu
+          grep -q 'kernelsu' drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          python3 - <<'PY'
+          p = "drivers/Kconfig"
+          lines = open(p).read().split("\n")
+          if not any("drivers/kernelsu/Kconfig" in l for l in lines):
+              idx = max(i for i, l in enumerate(lines) if l.strip() == "endmenu")
+              lines.insert(idx, 'source "drivers/kernelsu/Kconfig"')
+              open(p, "w").write("\n".join(lines))
+          PY
+          grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
+
+      - name: Apply SUSFS patch
+        if: ${{ inputs.susfs == 'true' }}
+        run: |
+          set -euo pipefail
+          PATCH="${GITHUB_WORKSPACE}/patches/susfs-${RANGE}.patch"
+          cd kernel
+          echo "Applying $(basename "$PATCH")"
+          patch -p1 --dry-run < "$PATCH"
+          patch -p1 --no-backup-if-mismatch < "$PATCH"
+
+      # ---------------- Build ----------------
+      - name: Compile Kernel
+        run: |
+          set -euo pipefail
+          cd kernel
+          touch ./.scmversion
+
+          # SUSFS sub-options (only the ones present in sKernelSU Kconfig take effect, rest are ignored by kconfig)
+          SUSFS_CONFIGS="KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT"
+
+          DEFCONFIG="arch/arm64/configs/${DEFCONFIG_NAME}"
+          if [ ! -f "$DEFCONFIG" ]; then
+            echo "::error::Defconfig not found: $DEFCONFIG"
+            exit 1
+          fi
+
+          if [ "$KERNEL_TYPE" = "KSU" ]; then
+            echo "CONFIG_KSU=y" >> "$DEFCONFIG"
+          fi
+          if [ "$SUSFS" = "true" ]; then
+            for c in $SUSFS_CONFIGS; do
+              echo "CONFIG_${c}=y" >> "$DEFCONFIG"
+            done
+          fi
+
+          case "$RANGE" in
+            "A10~13")
+              TC="${GITHUB_WORKSPACE}/toolchains"
+              export PATH="${TC}/clang/bin:${TC}/gcc-64/bin:${TC}/gcc-32/bin:${PATH}"
+              MAKE_ARGS=(
+                O=out ARCH=arm64
+                CC=clang
+                CLANG_TRIPLE=aarch64-linux-gnu-
+                CROSS_COMPILE="${TC}/gcc-64/bin/aarch64-linux-gnu-"
+                CROSS_COMPILE_ARM32="${TC}/gcc-32/bin/arm-linux-gnueabihf-"
+              )
+              BUILD_EXTRA=(CONFIG_NO_ERROR_ON_MISMATCH=y)
+              ;;
+            "A13~17")
+              export PATH="${GITHUB_WORKSPACE}/toolchains/neutron/bin:${PATH}"
+              MAKE_ARGS=(
+                O=out ARCH=arm64
+                LLVM=1 LLVM_IAS=1
+                CC=clang HOSTCC=clang HOSTCXX=clang++
+                LD=ld.lld AR=llvm-ar NM=llvm-nm
+                OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump
+                READELF=llvm-readelf STRIP=llvm-strip
+                CROSS_COMPILE=aarch64-linux-gnu-
+                CLANG_TRIPLE=aarch64-linux-gnu-
+              )
+              BUILD_EXTRA=()
+              ;;
+            *)
+              echo "::error::Unknown android_range: $RANGE"
+              exit 1
+              ;;
+          esac
+
+          echo "CLANG_VER=$(clang --version | head -n1)" >> "$GITHUB_ENV"
+
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG_NAME"
+
+          if [ "$KERNEL_TYPE" = "KSU" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU is not enabled after defconfig (check drivers/Kconfig hookup)"; exit 1; }
+          fi
+          if [ "$SUSFS" = "true" ]; then
+            grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::CONFIG_KSU_SUSFS did not stick (kconfig dependency missing, e.g. THREAD_INFO_IN_TASK)"; exit 1; }
+            echo "SUSFS options in .config:"
+            grep '^CONFIG_KSU_SUSFS' out/.config
+          fi
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" "${BUILD_EXTRA[@]}"
+
+      # ---------------- Packaging ----------------
+      - name: Determine zip name
+        id: kname
+        run: |
+          set -euo pipefail
+          cd kernel
+          LV=$(grep -oP '(?<=^CONFIG_LOCALVERSION=")[^"]*' out/.config | sed 's/^-//' || true)
+          KVER=$(make -s kernelversion)
+          DATE=$(TZ=Asia/Kolkata date +%Y%m%d-%H%M)
+          RANGE_TAG="${RANGE//\~/-}"
+
+          if [ "$KERNEL_TYPE" = "KSU" ]; then
+            KSU_TAG="sKernelSU"
+            [ "$SUSFS" = "true" ] && KSU_TAG="${KSU_TAG}-SuSFS"
+          else
+            KSU_TAG="NoKSU"
+          fi
+
+          BASE="$DEVICE"
+          if [ -n "$LV" ] && [ "$LV" != "$DEVICE" ]; then
+            BASE="${LV}_${DEVICE}"
+          fi
+
+          NAME="${BASE}_${KVER}_${KSU_TAG}_${RANGE_TAG}_${DATE}"
+          NAME=$(echo "$NAME" | tr -c 'A-Za-z0-9._\n-' '_')
+          echo "zip_name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "kver=${KVER}" >> "$GITHUB_OUTPUT"
+          echo "Zip name: ${NAME}"
+
+      - name: Make AnyKernel3
+        run: |
+          set -euo pipefail
+          ZIP_NAME="${{ steps.kname.outputs.zip_name }}"
+          BOOT_DIR="${GITHUB_WORKSPACE}/kernel/out/arch/arm64/boot"
+          git clone --depth=1 -b "$AK_BRANCH" "$AK_REPO" AnyKernel3
+
+          picked=""
+          for img in Image.gz-dtb Image.lz4-dtb Image.gz Image.lz4 Image; do
+            if [ -f "$BOOT_DIR/$img" ]; then
+              cp "$BOOT_DIR/$img" "AnyKernel3/$img"
+              picked="$img"
+              break
+            fi
+          done
+          if [ -z "$picked" ]; then
+            echo "::error::No kernel image found in $BOOT_DIR"
+            exit 1
+          fi
+          echo "Using $picked"
+
+          if [ -f "$BOOT_DIR/dtbo.img" ]; then
+            echo "dtbo.img found, adding to AnyKernel."
+            cp "$BOOT_DIR/dtbo.img" AnyKernel3/dtbo.img
+          fi
+
+          cd AnyKernel3
+          if [ "$KERNEL_TYPE" = "KSU" ]; then
+            sed -i "s|ksu_supported=false|ksu_supported=true|" anykernel.sh
+          fi
+          mkdir -p "${GITHUB_WORKSPACE}/out/AK3"
+          zip -r9 "${GITHUB_WORKSPACE}/out/AK3/${ZIP_NAME}.zip" * -x .git -x ".git/*" -x "*.zip"
+
+      # Workflow artifacts (Actions tab -> run -> Artifacts), NOT GitHub Releases
+      # archive: false = the flashable zip is uploaded as-is (no outer zip). Artifact name = zip file name.
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ github.workspace }}/out/AK3/${{ steps.kname.outputs.zip_name }}.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload raw kernel images
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.kname.outputs.zip_name }}-raw-images
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/arch/arm64/boot/Image.gz-dtb
+            kernel/out/arch/arm64/boot/Image.lz4
+            kernel/out/arch/arm64/boot/dtbo.img
+          if-no-files-found: ignore
+
+      - name: Build summary
+        run: |
+          ZIP="${GITHUB_WORKSPACE}/out/AK3/${{ steps.kname.outputs.zip_name }}.zip"
+          {
+            echo "### Kernel build done"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Zip | \`${{ steps.kname.outputs.zip_name }}.zip\` |"
+            echo "| Kernel | ${{ steps.kname.outputs.kver }} |"
+            echo "| Android range | ${RANGE} |"
+            echo "| Toolchain | ${CLANG_VER:-unknown} |"
+            echo "| Kernel type | ${KERNEL_TYPE} |"
+            echo "| sKernelSU commit | ${KSU_SHA:-n/a} |"
+            echo "| SUSFS | ${SUSFS} |"
+            echo "| sha256 | \`$(sha256sum "$ZIP" | cut -d' ' -f1)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
