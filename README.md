@@ -21,6 +21,7 @@ It started as two separate workflows (one for old kernels, one for new ones) and
 | `device_codename` | Used for the zip name, e.g. `RMX2020`. |
 | `kernel_type` | `KSU` or `NON-KSU`. |
 | `susfs` | `true` or `false`. Only makes sense with `KSU`. |
+| `nomount` | `true` or `false`. Builds [NoMount](https://github.com/maxsteeel/nomount) into the kernel. Works with or without KSU. |
 
 ## The two Android ranges
 
@@ -49,6 +50,18 @@ Same names, exactly, or it won't find them. A few things about how it behaves:
 - The patch is applied with `patch -p1` from the kernel root. It does a dry run first so you never end up with a half-patched tree.
 - After `make defconfig` it checks that `CONFIG_KSU_SUSFS=y` actually made it into `.config`. Kconfig silently drops options with unmet dependencies, so this check saves you from a "SUSFS build" that has no SUSFS in it.
 - The list of SUSFS sub-options that get enabled is in the **Compile Kernel** step (`SUSFS_CONFIGS`). If your patch doesn't have one of them, remove it from that list.
+
+### NoMount
+
+With `nomount = true` the workflow runs NoMount's own `kernel/setup.sh` (dev branch) at the kernel root. It clones the NoMount repo, links it into `fs/nomount` and hooks it into `fs/Makefile` and `fs/Kconfig`. Then `CONFIG_NOMOUNT=y` goes into the defconfig and the build checks that it actually stuck.
+
+It's applied after the SUSFS patch on purpose, because the setup script appends to `fs/Makefile` and `fs/Kconfig` and that could break a patch that touches the same files.
+
+On the device you still need the NoMount metamodule to use it, see the NoMount README.
+
+### Defconfig cleanup
+
+Before adding anything, the workflow strips old `CONFIG_KSU`, `CONFIG_KSU_TAMPER_SYSCALL_TABLE`, `CONFIG_KSU_SUSFS*` and `CONFIG_NOMOUNT` lines from the defconfig. If you regenerate the defconfig from a KSU/SUSFS build and commit it, those lines get baked in, and a later `susfs = false` run would otherwise still build with SUSFS. Other KSU options (like `CONFIG_KSU_DEBUG`) are left alone.
 
 ## Output
 

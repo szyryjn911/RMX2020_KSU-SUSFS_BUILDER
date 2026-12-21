@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       android_range:
-        description: Android version range
+        description: Android version range of the kernel
         required: true
         type: choice
         options:
@@ -47,6 +47,14 @@ on:
           - "false"
           - "true"
 
+      nomount:
+        description: Enable NoMount
+        required: true
+        type: choice
+        options:
+          - "false"
+          - "true"
+
 jobs:
   Kernel_CI:
     runs-on: ubuntu-latest
@@ -60,6 +68,7 @@ jobs:
       DEVICE: ${{ inputs.device_codename }}
       KERNEL_TYPE: ${{ inputs.kernel_type }}
       SUSFS: ${{ inputs.susfs }}
+      NOMOUNT: ${{ inputs.nomount }}
       AK_REPO: https://github.com/szyryjn911/AnyKernel3.git
       AK_BRANCH: RMX2020
 
@@ -204,6 +213,20 @@ jobs:
           patch -p1 --dry-run < "$PATCH"
           patch -p1 --no-backup-if-mismatch < "$PATCH"
 
+      # NoMount goes in after the SUSFS patch: its setup appends to fs/Makefile and
+      # fs/Kconfig, which could change the context a SUSFS patch expects there
+      - name: Setup NoMount
+        if: ${{ inputs.nomount == 'true' }}
+        run: |
+          set -euo pipefail
+          cd kernel
+          curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
+          if [ ! -f fs/nomount/Kconfig ]; then
+            echo "::error::NoMount setup did not link fs/nomount (is this a kernel tree with fs/ at the root?)"
+            exit 1
+          fi
+          grep -n 'nomount' fs/Makefile fs/Kconfig
+
       # ---------------- Build ----------------
       - name: Compile Kernel
         run: |
@@ -220,8 +243,15 @@ jobs:
             exit 1
           fi
 
+          # drop stale KSU/SUSFS/NOMOUNT lines (a regen bakes them into the defconfig) so this run's choice always wins
+          sed -i -E '/^(# )?CONFIG_(KSU(_TAMPER_SYSCALL_TABLE|_SUSFS[A-Z0-9_]*)?|NOMOUNT)[= ]/d' "$DEFCONFIG"
+
           if [ "$KERNEL_TYPE" = "KSU" ]; then
             echo "CONFIG_KSU=y" >> "$DEFCONFIG"
+            echo "CONFIG_KSU_TAMPER_SYSCALL_TABLE=y" >> "$DEFCONFIG"
+          fi
+          if [ "$NOMOUNT" = "true" ]; then
+            echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
           fi
           if [ "$SUSFS" = "true" ]; then
             for c in $SUSFS_CONFIGS; do
@@ -268,6 +298,10 @@ jobs:
 
           if [ "$KERNEL_TYPE" = "KSU" ]; then
             grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU is not enabled after defconfig (check drivers/Kconfig hookup)"; exit 1; }
+            grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y' out/.config || { echo "::error::CONFIG_KSU_TAMPER_SYSCALL_TABLE did not stick"; exit 1; }
+          fi
+          if [ "$NOMOUNT" = "true" ]; then
+            grep -q '^CONFIG_NOMOUNT=y' out/.config || { echo "::error::CONFIG_NOMOUNT did not stick (check fs/Kconfig hookup)"; exit 1; }
           fi
           if [ "$SUSFS" = "true" ]; then
             grep -q '^CONFIG_KSU_SUSFS=y' out/.config || { echo "::error::CONFIG_KSU_SUSFS did not stick (kconfig dependency missing, e.g. THREAD_INFO_IN_TASK)"; exit 1; }
@@ -293,6 +327,9 @@ jobs:
             [ "$SUSFS" = "true" ] && KSU_TAG="${KSU_TAG}-SuSFS"
           else
             KSU_TAG="NoKSU"
+          fi
+          if [ "$NOMOUNT" = "true" ]; then
+            KSU_TAG="${KSU_TAG}-NoMount"
           fi
 
           BASE="$DEVICE"
@@ -375,5 +412,6 @@ jobs:
             echo "| Kernel type | ${KERNEL_TYPE} |"
             echo "| sKernelSU commit | ${KSU_SHA:-n/a} |"
             echo "| SUSFS | ${SUSFS} |"
+            echo "| NoMount | ${NOMOUNT} |"
             echo "| sha256 | \`$(sha256sum "$ZIP" | cut -d' ' -f1)\` |"
           } >> "$GITHUB_STEP_SUMMARY"
